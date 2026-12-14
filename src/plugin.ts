@@ -1,4 +1,4 @@
-import { GatewayClient, GatewayRequestError, GatewayTransportError } from './gateway.js'
+import { GatewayClient, GatewayConnectionRequiredError, GatewayRequestError, GatewayTransportError } from './gateway.js'
 import { OAuthClient, OAuthLoginRequiredError, OAuthTransportError } from './pkce.js'
 import { TaskRunner } from './task-runner.js'
 import { ConnectionActionError, type ConnectionNotice, type ConnectionPhase, type ConnectionSnapshot, type DescriptionEdit, type SharedDescription } from './connection-state.js'
@@ -23,6 +23,7 @@ export class A2ABridge {
   private nextClaimInspectionAt = Infinity
   private needsRegistration = false
   private nextRegistrationAt = 0
+  private registrationRenewAt = Infinity
   private restoreAfterAuthorization = false
   private authorizationTimer: ReturnType<typeof setTimeout> | undefined
   private disposed = false
@@ -214,7 +215,7 @@ export class A2ABridge {
   }
 
   private retryableConnectionError(error: unknown): boolean {
-    return error instanceof GatewayTransportError || error instanceof OAuthTransportError || (error instanceof GatewayRequestError
+    return error instanceof GatewayConnectionRequiredError || error instanceof GatewayTransportError || error instanceof OAuthTransportError || (error instanceof GatewayRequestError
       && (error.status >= 500 || [408, 429].includes(error.status) || error.code === 'execution_protocol_required'))
   }
 
@@ -232,6 +233,12 @@ export class A2ABridge {
         throw new Error('The platform must support task events and machine execution protocol version 1')
       }
       await this.runner.initialize(registration.taskEventsVersion, registration.executionLeaseVersion)
+      const now = Date.now()
+      const expiresAt = Date.parse(registration.expiresAt ?? '')
+      const lifetime = expiresAt - now
+      this.registrationRenewAt = Number.isFinite(expiresAt)
+        ? now + Math.max(1000, lifetime - Math.min(60_000, Math.max(0, lifetime * 0.2)))
+        : Infinity
     } catch (error) { this.authorized = await this.oauth.hasCredentials(); throw error }
     signal?.throwIfAborted()
     if (this.disposed) return
@@ -416,7 +423,8 @@ export class A2ABridge {
     )
     while (!stopController.signal.aborted) {
       try {
-        if (this.needsRegistration) {
+        if (this.needsRegistration || Date.now() >= this.registrationRenewAt) {
+          this.needsRegistration = true
           await this.sleep(Math.max(0, this.nextRegistrationAt - Date.now()), stopController.signal)
           if (stopController.signal.aborted) break
           this.nextRegistrationAt = Date.now() + this.registrationRetryDelay()
@@ -466,12 +474,16 @@ export class A2ABridge {
           }
           if (envelope) this.dispatch({ type: 'task', envelope })
           await this.sleep(
-            envelope ? Math.min(delay, 250) : delay,
+            Math.min(envelope ? Math.min(delay, 250) : delay, Math.max(0, this.registrationRenewAt - Date.now())),
             stopController.signal,
           )
           continue
         }
-        for await (const event of this.gateway.events(stopController.signal, this.lastEventId)) {
+        // An open event stream must yield to the device registration deadline.
+        const streamSignal = Number.isFinite(this.registrationRenewAt)
+          ? AbortSignal.any([stopController.signal, AbortSignal.timeout(Math.min(2_147_483_647, Math.max(1, Math.ceil(this.registrationRenewAt - Date.now()))))])
+          : stopController.signal
+        for await (const event of this.gateway.events(streamSignal, this.lastEventId)) {
           if (stopController.signal.aborted) break
           this.phase = 'connected'
           this.lastContactAt = Date.now()
@@ -487,6 +499,7 @@ export class A2ABridge {
             })
           }
         }
+        if (!stopController.signal.aborted) this.phase = 'reconnecting'
       } catch (error) {
         if (error instanceof OAuthLoginRequiredError && !stopController.signal.aborted) {
           // Revocation is an intentional disconnect. Only a local user action
@@ -500,7 +513,7 @@ export class A2ABridge {
           return
         }
         if (!stopController.signal.aborted) {
-          if (error instanceof GatewayRequestError && error.code === 'execution_protocol_required') {
+          if (error instanceof GatewayConnectionRequiredError || (error instanceof GatewayRequestError && error.code === 'execution_protocol_required')) {
             this.needsRegistration = true
             this.nextRegistrationAt = Math.max(this.nextRegistrationAt, Date.now() + this.registrationRetryDelay())
           } else if (this.needsRegistration && !this.retryableConnectionError(error)) {
@@ -516,7 +529,7 @@ export class A2ABridge {
           })
         }
       }
-      if (!stopController.signal.aborted) await this.sleep(delay, stopController.signal)
+      if (!stopController.signal.aborted) await this.sleep(Math.min(delay, Math.max(0, this.registrationRenewAt - Date.now())), stopController.signal)
     }
   }
 
